@@ -1,8 +1,8 @@
 use crate::config::{DockConfig, DockItem};
 use crate::launcher::list_installed_apps;
 use crate::updater::{
-    open_folder_for_path, open_url_in_browser, releases_url, repo_slug, restart_application,
-    ReleaseInfo, UpdatePhase, Updater,
+    ReleaseInfo, UpdatePhase, Updater, open_folder_for_path, open_url_in_browser, releases_url,
+    repo_slug, restart_application,
 };
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -50,7 +50,9 @@ pub fn show_secondary_bar_position_dialog(
     area.set_margin_top(16);
     area.set_margin_bottom(16);
 
-    let lbl = gtk::Label::new(Some("Elige la ubicación de la nueva barra (iniciará vacía):"));
+    let lbl = gtk::Label::new(Some(
+        "Elige la ubicación de la nueva barra (iniciará vacía):",
+    ));
     lbl.set_halign(gtk::Align::Start);
 
     let combo = gtk::ComboBoxText::new();
@@ -461,6 +463,13 @@ pub fn show_settings_dialog(parent: &gtk::Window, cfg: &mut DockConfig) -> bool 
     let spin_delay = gtk::SpinButton::with_range(0.0, 3.0, 1.0);
     spin_delay.set_value(cfg.hide_delay_secs.clamp(0, 3) as f64);
 
+    let lbl_edge_margin = gtk::Label::new(Some(
+        "Margen de detección del borde (px, barra principal y secundaria):",
+    ));
+    lbl_edge_margin.set_halign(gtk::Align::Start);
+    let spin_edge_margin = gtk::SpinButton::with_range(0.0, 100.0, 1.0);
+    spin_edge_margin.set_value(cfg.edge_margin.clamp(0, 100) as f64);
+
     let chk_hover_zoom = gtk::CheckButton::with_label(
         "Animación aumento de icono (true = activado / false = desactivado)",
     );
@@ -486,6 +495,8 @@ pub fn show_settings_dialog(parent: &gtk::Window, cfg: &mut DockConfig) -> bool 
         chk_auto_hide.upcast_ref(),
         lbl_delay.upcast_ref(),
         spin_delay.upcast_ref(),
+        lbl_edge_margin.upcast_ref(),
+        spin_edge_margin.upcast_ref(),
         chk_hover_zoom.upcast_ref(),
         lbl_zoom_pct.upcast_ref(),
         spin_zoom_pct.upcast_ref(),
@@ -506,6 +517,7 @@ pub fn show_settings_dialog(parent: &gtk::Window, cfg: &mut DockConfig) -> bool 
         cfg.show_add_button = chk_add_btn.is_active();
         cfg.auto_hide = chk_auto_hide.is_active();
         cfg.hide_delay_secs = (spin_delay.value().round() as i32).clamp(0, 3);
+        cfg.edge_margin = (spin_edge_margin.value().round() as i32).clamp(0, 100);
         cfg.hover_zoom = chk_hover_zoom.is_active();
         cfg.hover_zoom_pct = spin_zoom_pct.value().clamp(1.0, 50.0);
     }
@@ -653,9 +665,7 @@ pub fn show_updater_dialog(parent: &gtk::Window, updater: &Updater) {
                 lbl_c.set_text(&format!("Estado: {}", format_update_phase(&phase)));
                 match phase {
                     UpdatePhase::AppliedReadyToRestart {
-                        zip_path,
-                        bin_path,
-                        ..
+                        zip_path, bin_path, ..
                     } => {
                         *zip_c.borrow_mut() = Some(zip_path);
                         *bin_c.borrow_mut() = Some(bin_path);
@@ -733,15 +743,16 @@ pub fn show_updater_dialog(parent: &gtk::Window, updater: &Updater) {
                             *info_c.borrow_mut() = Some(info.clone());
                             b_inst_c.set_sensitive(info.asset_download_url.is_some());
                             if !info.notes.trim().is_empty() {
-                                lbl_n_c.set_text(&format!("Notas de la versión:\n{}", info.notes.trim()));
+                                lbl_n_c.set_text(&format!(
+                                    "Notas de la versión:\n{}",
+                                    info.notes.trim()
+                                ));
                             } else {
                                 lbl_n_c.set_text("Sin notas adicionales en este release.");
                             }
                         }
                         UpdatePhase::AppliedReadyToRestart {
-                            zip_path,
-                            bin_path,
-                            ..
+                            zip_path, bin_path, ..
                         } => {
                             *zip_c.borrow_mut() = Some(zip_path);
                             *bin_c.borrow_mut() = Some(bin_path);

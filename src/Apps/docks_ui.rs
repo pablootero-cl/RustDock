@@ -1,6 +1,6 @@
 use crate::config::{
-    count_visible_entries, create_folder_item, load_config, save_config, DockConfig, DockItem,
-    SecondaryBarConfig,
+    DockConfig, DockItem, SecondaryBarConfig, available_secondary_positions, count_visible_entries,
+    create_folder_item, load_config, next_non_overlapping_position, save_config,
 };
 use crate::dialogs::{
     show_app_picker_dialog, show_error, show_folder_customizer, show_rename_dialog,
@@ -197,6 +197,118 @@ impl DockApp {
         app
     }
 
+    fn is_secondary_hidden(&self) -> bool {
+        self.config
+            .try_borrow()
+            .ok()
+            .and_then(|c| c.secondary_bar.as_ref().map(|s| s.hidden))
+            .unwrap_or(false)
+    }
+
+    fn set_secondary_hidden(self: &Rc<Self>, hidden: bool) {
+        let mut changed = false;
+        if let Ok(mut cfg) = self.config.try_borrow_mut()
+            && let Some(ref mut sec) = cfg.secondary_bar
+        {
+            sec.hidden = hidden;
+            save_config(&cfg);
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+
+        if hidden {
+            if let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec_win) = *sec_opt
+            {
+                if let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut() {
+                    *dl = None;
+                }
+                if let Ok(mut st) = sec_win.slide_start.try_borrow_mut() {
+                    *st = None;
+                }
+                if let Ok(mut p) = sec_win.slide_progress.try_borrow_mut() {
+                    *p = 0.0;
+                }
+                if let Ok(mut ph) = sec_win.slide_phase.try_borrow_mut() {
+                    *ph = SlidePhase::IdleHidden;
+                }
+                sec_win.window.hide();
+            }
+        } else {
+            let auto_hide_now = self
+                .config
+                .try_borrow()
+                .ok()
+                .map(|c| c.auto_hide)
+                .unwrap_or(false);
+            if let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec_win) = *sec_opt
+            {
+                if let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut() {
+                    *dl = None;
+                }
+                if let Ok(mut st) = sec_win.slide_start.try_borrow_mut() {
+                    *st = None;
+                }
+                if !auto_hide_now {
+                    if let Ok(mut p) = sec_win.slide_progress.try_borrow_mut() {
+                        *p = 1.0;
+                    }
+                    if let Ok(mut ph) = sec_win.slide_phase.try_borrow_mut() {
+                        *ph = SlidePhase::IdleVisible;
+                    }
+                } else {
+                    if let Ok(mut p) = sec_win.slide_progress.try_borrow_mut() {
+                        *p = 0.0;
+                    }
+                    if let Ok(mut ph) = sec_win.slide_phase.try_borrow_mut() {
+                        *ph = SlidePhase::IdleHidden;
+                    }
+                }
+            }
+            self.render_secondary();
+            if !auto_hide_now
+                && let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec_win) = *sec_opt
+            {
+                sec_win.window.show_all();
+            }
+        }
+    }
+
+    fn toggle_secondary_position(self: &Rc<Self>) {
+        let mut updated = false;
+        if let Ok(mut cfg) = self.config.try_borrow_mut() {
+            let primary_pos = cfg.position.clone();
+            if let Some(ref mut sec) = cfg.secondary_bar
+                && let Some(next_pos) = next_non_overlapping_position(&primary_pos, &sec.position)
+            {
+                sec.position = next_pos;
+                save_config(&cfg);
+                updated = true;
+            }
+        }
+        if updated {
+            self.render_secondary();
+            if !self.is_secondary_hidden() {
+                let auto_hide_now = self
+                    .config
+                    .try_borrow()
+                    .ok()
+                    .map(|c| c.auto_hide)
+                    .unwrap_or(false);
+                if !auto_hide_now
+                    && let Ok(sec_opt) = self.secondary.try_borrow()
+                    && let Some(ref sec_win) = *sec_opt
+                {
+                    sec_win.window.show_all();
+                }
+            }
+        }
+    }
+
     fn force_visible_state(&self) {
         if let Ok(mut dl) = self.hide_deadline.try_borrow_mut() {
             *dl = None;
@@ -212,6 +324,15 @@ impl DockApp {
         }
         self.update_layout();
         self.window.show_all();
+
+        if self.is_secondary_hidden() {
+            if let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec_win) = *sec_opt
+            {
+                sec_win.window.hide();
+            }
+            return;
+        }
 
         if let Ok(sec_opt) = self.secondary.try_borrow()
             && let Some(ref sec_win) = *sec_opt
@@ -291,42 +412,40 @@ impl DockApp {
 
             {
                 let app_weak = Rc::downgrade(self);
-                win.connect_drag_data_received(
-                    move |_, drag_ctx, _, _, selection, info, time| {
-                        if info != 1 {
-                            return;
-                        }
-                        if let Some(app) = app_weak.upgrade() {
-                            let uris = selection.uris();
-                            let mut changed = false;
-                            if let Ok(mut cfg) = app.config.try_borrow_mut()
-                                && let Some(ref mut sec) = cfg.secondary_bar
-                            {
-                                for uri in uris {
-                                    let gfile = gio::File::for_uri(uri.as_str());
-                                    if let Some(path) = gfile.path() {
-                                        if path.is_dir() {
-                                            if let Some(folder_item) = create_folder_item(&path) {
-                                                sec.apps.push(folder_item);
-                                                changed = true;
-                                            }
-                                        } else if path.exists() {
-                                            sec.apps.push(parse_desktop_file(&path));
+                win.connect_drag_data_received(move |_, drag_ctx, _, _, selection, info, time| {
+                    if info != 1 {
+                        return;
+                    }
+                    if let Some(app) = app_weak.upgrade() {
+                        let uris = selection.uris();
+                        let mut changed = false;
+                        if let Ok(mut cfg) = app.config.try_borrow_mut()
+                            && let Some(ref mut sec) = cfg.secondary_bar
+                        {
+                            for uri in uris {
+                                let gfile = gio::File::for_uri(uri.as_str());
+                                if let Some(path) = gfile.path() {
+                                    if path.is_dir() {
+                                        if let Some(folder_item) = create_folder_item(&path) {
+                                            sec.apps.push(folder_item);
                                             changed = true;
                                         }
+                                    } else if path.exists() {
+                                        sec.apps.push(parse_desktop_file(&path));
+                                        changed = true;
                                     }
-                                }
-                                if changed {
-                                    save_config(&cfg);
                                 }
                             }
                             if changed {
-                                app.render_secondary();
+                                save_config(&cfg);
                             }
                         }
-                        drag_ctx.drag_finish(true, false, time);
-                    },
-                );
+                        if changed {
+                            app.render_secondary();
+                        }
+                    }
+                    drag_ctx.drag_finish(true, false, time);
+                });
             }
 
             {
@@ -370,16 +489,28 @@ impl DockApp {
             .map(|c| c.position.clone())
             .unwrap_or_else(|| "left".to_string());
 
+        let allowed = available_secondary_positions(&primary_pos);
+        if allowed.is_empty() {
+            return;
+        }
+
         let Some(chosen_pos) = show_secondary_bar_position_dialog(&self.window, &primary_pos)
         else {
             return;
         };
 
+        let safe_pos = if chosen_pos == primary_pos {
+            allowed[0].to_string()
+        } else {
+            chosen_pos
+        };
+
         if let Ok(mut cfg) = self.config.try_borrow_mut() {
             cfg.secondary_bar = Some(SecondaryBarConfig {
-                position: chosen_pos,
+                position: safe_pos,
                 auto_hide: cfg.auto_hide,
                 hide_delay_secs: cfg.hide_delay_secs,
+                hidden: false,
                 apps: Vec::new(),
             });
             save_config(&cfg);
@@ -410,7 +541,8 @@ impl DockApp {
                 .map(|v| v.clone())
                 .unwrap_or_default();
 
-            if let Ok(sec_opt) = app.secondary.try_borrow()
+            if !app.is_secondary_hidden()
+                && let Ok(sec_opt) = app.secondary.try_borrow()
                 && let Some(ref sec) = *sec_opt
                 && let Ok(sec_items) = sec.hover_anims.try_borrow()
             {
@@ -539,9 +671,8 @@ impl DockApp {
         let elapsed_equivalent_ms = (1.0 - remaining_frac) * ANIM_DURATION_MS;
 
         if let Ok(mut start) = self.slide_start.try_borrow_mut() {
-            *start = Some(
-                now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64),
-            );
+            *start =
+                Some(now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64));
         }
         if let Ok(mut phase) = self.slide_phase.try_borrow_mut() {
             *phase = SlidePhase::SlidingIn;
@@ -559,9 +690,8 @@ impl DockApp {
         let elapsed_equivalent_ms = (1.0 - remaining_frac) * ANIM_DURATION_MS;
 
         if let Ok(mut start) = self.slide_start.try_borrow_mut() {
-            *start = Some(
-                now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64),
-            );
+            *start =
+                Some(now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64));
         }
         if let Ok(mut phase) = self.slide_phase.try_borrow_mut() {
             *phase = SlidePhase::SlidingOut;
@@ -573,6 +703,10 @@ impl DockApp {
     }
 
     fn start_secondary_slide_in(&self) {
+        if self.is_secondary_hidden() {
+            return;
+        }
+
         let Ok(sec_opt) = self.secondary.try_borrow() else {
             return;
         };
@@ -586,9 +720,8 @@ impl DockApp {
         let elapsed_equivalent_ms = (1.0 - remaining_frac) * ANIM_DURATION_MS;
 
         if let Ok(mut start) = sec.slide_start.try_borrow_mut() {
-            *start = Some(
-                now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64),
-            );
+            *start =
+                Some(now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64));
         }
         if let Ok(mut phase) = sec.slide_phase.try_borrow_mut() {
             *phase = SlidePhase::SlidingIn;
@@ -614,9 +747,8 @@ impl DockApp {
         let elapsed_equivalent_ms = (1.0 - remaining_frac) * ANIM_DURATION_MS;
 
         if let Ok(mut start) = sec.slide_start.try_borrow_mut() {
-            *start = Some(
-                now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64),
-            );
+            *start =
+                Some(now - std::time::Duration::from_millis(elapsed_equivalent_ms.round() as u64));
         }
         if let Ok(mut phase) = sec.slide_phase.try_borrow_mut() {
             *phase = SlidePhase::SlidingOut;
@@ -670,6 +802,15 @@ impl DockApp {
     }
 
     fn apply_secondary_animated_position(&self) {
+        if self.is_secondary_hidden() {
+            if let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec) = *sec_opt
+            {
+                sec.window.hide();
+            }
+            return;
+        }
+
         let (pos, thickness, icon_sz, apps_len, show_add_btn) = {
             let Ok(cfg) = self.config.try_borrow() else {
                 return;
@@ -785,71 +926,80 @@ impl DockApp {
                 }
             }
 
-            let sec_state = app.secondary.try_borrow().ok().and_then(|s| {
-                s.as_ref().map(|w| {
-                    let ph = w
-                        .slide_phase
-                        .try_borrow()
-                        .map(|p| *p)
-                        .unwrap_or(SlidePhase::IdleVisible);
-                    let st = w.slide_start.try_borrow().ok().and_then(|x| *x);
-                    (ph, st)
-                })
-            });
+            if app.is_secondary_hidden() {
+                if let Ok(sec_opt) = app.secondary.try_borrow()
+                    && let Some(ref sec) = *sec_opt
+                {
+                    sec.window.hide();
+                }
+            } else {
+                let sec_state = app.secondary.try_borrow().ok().and_then(|s| {
+                    s.as_ref().map(|w| {
+                        let ph = w
+                            .slide_phase
+                            .try_borrow()
+                            .map(|p| *p)
+                            .unwrap_or(SlidePhase::IdleVisible);
+                        let st = w.slide_start.try_borrow().ok().and_then(|x| *x);
+                        (ph, st)
+                    })
+                });
 
-            if let Some((sec_phase, Some(sec_start))) = sec_state
-                && matches!(sec_phase, SlidePhase::SlidingIn | SlidePhase::SlidingOut)
-            {
-                let elapsed_ms = now.saturating_duration_since(sec_start).as_secs_f64() * 1000.0;
-                let raw_t = (elapsed_ms / ANIM_DURATION_MS).clamp(0.0, 1.0);
-                let eased_t = 1.0 - (1.0 - raw_t).powi(2);
-                let finished = raw_t >= 1.0;
+                if let Some((sec_phase, Some(sec_start))) = sec_state
+                    && matches!(sec_phase, SlidePhase::SlidingIn | SlidePhase::SlidingOut)
+                {
+                    let elapsed_ms =
+                        now.saturating_duration_since(sec_start).as_secs_f64() * 1000.0;
+                    let raw_t = (elapsed_ms / ANIM_DURATION_MS).clamp(0.0, 1.0);
+                    let eased_t = 1.0 - (1.0 - raw_t).powi(2);
+                    let finished = raw_t >= 1.0;
 
-                match sec_phase {
-                    SlidePhase::SlidingIn => {
-                        let next_p = if finished { 1.0 } else { eased_t };
-                        if let Ok(sec_opt) = app.secondary.try_borrow()
-                            && let Some(ref sec) = *sec_opt
-                            && let Ok(mut p) = sec.slide_progress.try_borrow_mut()
-                        {
-                            *p = next_p;
-                        }
-                        app.apply_secondary_animated_position();
-                        if finished
-                            && let Ok(sec_opt) = app.secondary.try_borrow()
-                            && let Some(ref sec) = *sec_opt
-                        {
-                            if let Ok(mut ph) = sec.slide_phase.try_borrow_mut() {
-                                *ph = SlidePhase::IdleVisible;
+                    match sec_phase {
+                        SlidePhase::SlidingIn => {
+                            let next_p = if finished { 1.0 } else { eased_t };
+                            if let Ok(sec_opt) = app.secondary.try_borrow()
+                                && let Some(ref sec) = *sec_opt
+                                && let Ok(mut p) = sec.slide_progress.try_borrow_mut()
+                            {
+                                *p = next_p;
                             }
-                            if let Ok(mut st) = sec.slide_start.try_borrow_mut() {
-                                *st = None;
+                            app.apply_secondary_animated_position();
+                            if finished
+                                && let Ok(sec_opt) = app.secondary.try_borrow()
+                                && let Some(ref sec) = *sec_opt
+                            {
+                                if let Ok(mut ph) = sec.slide_phase.try_borrow_mut() {
+                                    *ph = SlidePhase::IdleVisible;
+                                }
+                                if let Ok(mut st) = sec.slide_start.try_borrow_mut() {
+                                    *st = None;
+                                }
                             }
                         }
+                        SlidePhase::SlidingOut => {
+                            let next_p = if finished { 0.0 } else { 1.0 - eased_t };
+                            if let Ok(sec_opt) = app.secondary.try_borrow()
+                                && let Some(ref sec) = *sec_opt
+                                && let Ok(mut p) = sec.slide_progress.try_borrow_mut()
+                            {
+                                *p = next_p;
+                            }
+                            app.apply_secondary_animated_position();
+                            if finished
+                                && let Ok(sec_opt) = app.secondary.try_borrow()
+                                && let Some(ref sec) = *sec_opt
+                            {
+                                if let Ok(mut ph) = sec.slide_phase.try_borrow_mut() {
+                                    *ph = SlidePhase::IdleHidden;
+                                }
+                                if let Ok(mut st) = sec.slide_start.try_borrow_mut() {
+                                    *st = None;
+                                }
+                                sec.window.hide();
+                            }
+                        }
+                        _ => {}
                     }
-                    SlidePhase::SlidingOut => {
-                        let next_p = if finished { 0.0 } else { 1.0 - eased_t };
-                        if let Ok(sec_opt) = app.secondary.try_borrow()
-                            && let Some(ref sec) = *sec_opt
-                            && let Ok(mut p) = sec.slide_progress.try_borrow_mut()
-                        {
-                            *p = next_p;
-                        }
-                        app.apply_secondary_animated_position();
-                        if finished
-                            && let Ok(sec_opt) = app.secondary.try_borrow()
-                            && let Some(ref sec) = *sec_opt
-                        {
-                            if let Ok(mut ph) = sec.slide_phase.try_borrow_mut() {
-                                *ph = SlidePhase::IdleHidden;
-                            }
-                            if let Ok(mut st) = sec.slide_start.try_borrow_mut() {
-                                *st = None;
-                            }
-                            sec.window.hide();
-                        }
-                    }
-                    _ => {}
                 }
             }
 
@@ -864,13 +1014,14 @@ impl DockApp {
                 return glib::ControlFlow::Break;
             };
 
-            let (auto_hide, hide_delay_secs, pos, sec_cfg) = {
+            let (auto_hide, hide_delay_secs, edge_margin, pos, sec_cfg) = {
                 let Ok(cfg) = app.config.try_borrow() else {
                     return glib::ControlFlow::Continue;
                 };
                 (
                     cfg.auto_hide,
                     cfg.hide_delay_secs.clamp(0, 3) as u64,
+                    cfg.edge_margin.clamp(0, 100),
                     cfg.position.clone(),
                     cfg.secondary_bar.clone(),
                 )
@@ -900,7 +1051,6 @@ impl DockApp {
                     .or_else(|| display.monitor(0));
 
                 if let Some(geom) = monitor.map(|m| m.geometry()) {
-                    let edge_margin = 6;
                     let near_edge = match pos.as_str() {
                         "left" => px >= geom.x() && px <= geom.x() + edge_margin,
                         "right" => {
@@ -936,14 +1086,20 @@ impl DockApp {
                         if let Ok(mut deadline) = app.hide_deadline.try_borrow_mut() {
                             *deadline = None;
                         }
-                        if matches!(current_phase, SlidePhase::IdleHidden | SlidePhase::SlidingOut) {
+                        if matches!(
+                            current_phase,
+                            SlidePhase::IdleHidden | SlidePhase::SlidingOut
+                        ) {
                             app.start_slide_in();
                         }
                     } else if hide_delay_secs == 0 {
                         if let Ok(mut deadline) = app.hide_deadline.try_borrow_mut() {
                             *deadline = None;
                         }
-                        if matches!(current_phase, SlidePhase::IdleVisible | SlidePhase::SlidingIn) {
+                        if matches!(
+                            current_phase,
+                            SlidePhase::IdleVisible | SlidePhase::SlidingIn
+                        ) {
                             app.start_slide_out();
                         }
                     } else {
@@ -983,12 +1139,8 @@ impl DockApp {
                 }
             }
 
-            if let Some(sec) = sec_cfg
-                && let Some(display) = gdk::Display::default()
-                && let Some(seat) = display.default_seat()
-                && let Some(pointer) = seat.pointer()
-            {
-                if !auto_hide {
+            if let Some(sec) = sec_cfg {
+                if sec.hidden {
                     if let Ok(sec_opt) = app.secondary.try_borrow()
                         && let Some(ref sec_win) = *sec_opt
                     {
@@ -998,126 +1150,112 @@ impl DockApp {
                         if let Ok(mut st) = sec_win.slide_start.try_borrow_mut() {
                             *st = None;
                         }
-                        let cp = sec_win.slide_progress.try_borrow().map(|v| *v).unwrap_or(1.0);
-                        let cph = sec_win
-                            .slide_phase
-                            .try_borrow()
-                            .map(|p| *p)
-                            .unwrap_or(SlidePhase::IdleVisible);
-                        if (cp - 1.0).abs() > f64::EPSILON
-                            || cph != SlidePhase::IdleVisible
-                            || !sec_win.window.is_visible()
-                        {
-                            if let Ok(mut p) = sec_win.slide_progress.try_borrow_mut() {
-                                *p = 1.0;
-                            }
-                            if let Ok(mut ph) = sec_win.slide_phase.try_borrow_mut() {
-                                *ph = SlidePhase::IdleVisible;
-                            }
-                            drop(sec_opt);
-                            app.update_secondary_layout();
-                            if let Ok(sec_opt2) = app.secondary.try_borrow()
-                                && let Some(ref sec_win2) = *sec_opt2
-                            {
-                                sec_win2.window.show_all();
-                            }
+                        if let Ok(mut p) = sec_win.slide_progress.try_borrow_mut() {
+                            *p = 0.0;
+                        }
+                        if let Ok(mut ph) = sec_win.slide_phase.try_borrow_mut() {
+                            *ph = SlidePhase::IdleHidden;
+                        }
+                        if sec_win.window.is_visible() {
+                            sec_win.window.hide();
                         }
                     }
-                } else {
-                    let (_, px, py) = pointer.position();
-                    let monitor = display
-                        .monitor_at_point(px, py)
-                        .or_else(|| display.primary_monitor())
-                        .or_else(|| display.monitor(0));
-                    if let Some(geom) = monitor.map(|m| m.geometry()) {
-                        let edge_margin = 6;
-                        let near_edge = match sec.position.as_str() {
-                            "left" => px >= geom.x() && px <= geom.x() + edge_margin,
-                            "right" => {
-                                px <= geom.x() + geom.width()
-                                    && px >= geom.x() + geom.width() - edge_margin
-                            }
-                            "top" => py >= geom.y() && py <= geom.y() + edge_margin,
-                            _ => {
-                                py <= geom.y() + geom.height()
-                                    && py >= geom.y() + geom.height() - edge_margin
-                            }
-                        };
-
-                        let mut inside_sec = false;
-                        let mut cph = SlidePhase::IdleVisible;
+                } else if let Some(display) = gdk::Display::default()
+                    && let Some(seat) = display.default_seat()
+                    && let Some(pointer) = seat.pointer()
+                {
+                    if !auto_hide {
                         if let Ok(sec_opt) = app.secondary.try_borrow()
                             && let Some(ref sec_win) = *sec_opt
                         {
-                            cph = sec_win
+                            if let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut() {
+                                *dl = None;
+                            }
+                            if let Ok(mut st) = sec_win.slide_start.try_borrow_mut() {
+                                *st = None;
+                            }
+                            let cp = sec_win
+                                .slide_progress
+                                .try_borrow()
+                                .map(|v| *v)
+                                .unwrap_or(1.0);
+                            let cph = sec_win
                                 .slide_phase
                                 .try_borrow()
                                 .map(|p| *p)
                                 .unwrap_or(SlidePhase::IdleVisible);
-                            if sec_win.window.is_visible() {
-                                let (wx, wy) = sec_win.window.position();
-                                let (ww, wh) = sec_win.window.size();
-                                let pad = 12;
-                                inside_sec = px >= wx - pad
-                                    && px <= wx + ww + pad
-                                    && py >= wy - pad
-                                    && py <= wy + wh + pad;
+                            if (cp - 1.0).abs() > f64::EPSILON
+                                || cph != SlidePhase::IdleVisible
+                                || !sec_win.window.is_visible()
+                            {
+                                if let Ok(mut p) = sec_win.slide_progress.try_borrow_mut() {
+                                    *p = 1.0;
+                                }
+                                if let Ok(mut ph) = sec_win.slide_phase.try_borrow_mut() {
+                                    *ph = SlidePhase::IdleVisible;
+                                }
+                                drop(sec_opt);
+                                app.update_secondary_layout();
+                                if let Ok(sec_opt2) = app.secondary.try_borrow()
+                                    && let Some(ref sec_win2) = *sec_opt2
+                                {
+                                    sec_win2.window.show_all();
+                                }
                             }
                         }
+                    } else {
+                        let (_, px, py) = pointer.position();
+                        let monitor = display
+                            .monitor_at_point(px, py)
+                            .or_else(|| display.primary_monitor())
+                            .or_else(|| display.monitor(0));
+                        if let Some(geom) = monitor.map(|m| m.geometry()) {
+                            let near_edge = match sec.position.as_str() {
+                                "left" => px >= geom.x() && px <= geom.x() + edge_margin,
+                                "right" => {
+                                    px <= geom.x() + geom.width()
+                                        && px >= geom.x() + geom.width() - edge_margin
+                                }
+                                "top" => py >= geom.y() && py <= geom.y() + edge_margin,
+                                _ => {
+                                    py <= geom.y() + geom.height()
+                                        && py >= geom.y() + geom.height() - edge_margin
+                                }
+                            };
 
-                        let should_keep_open = near_edge || inside_sec;
-                        if should_keep_open {
+                            let mut inside_sec = false;
+                            let mut cph = SlidePhase::IdleVisible;
                             if let Ok(sec_opt) = app.secondary.try_borrow()
                                 && let Some(ref sec_win) = *sec_opt
-                                && let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut()
                             {
-                                *dl = None;
+                                cph = sec_win
+                                    .slide_phase
+                                    .try_borrow()
+                                    .map(|p| *p)
+                                    .unwrap_or(SlidePhase::IdleVisible);
+                                if sec_win.window.is_visible() {
+                                    let (wx, wy) = sec_win.window.position();
+                                    let (ww, wh) = sec_win.window.size();
+                                    let pad = 12;
+                                    inside_sec = px >= wx - pad
+                                        && px <= wx + ww + pad
+                                        && py >= wy - pad
+                                        && py <= wy + wh + pad;
+                                }
                             }
-                            if matches!(cph, SlidePhase::IdleHidden | SlidePhase::SlidingOut) {
-                                app.start_secondary_slide_in();
-                            }
-                        } else if hide_delay_secs == 0 {
-                            if let Ok(sec_opt) = app.secondary.try_borrow()
-                                && let Some(ref sec_win) = *sec_opt
-                                && let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut()
-                            {
-                                *dl = None;
-                            }
-                            if matches!(cph, SlidePhase::IdleVisible | SlidePhase::SlidingIn) {
-                                app.start_secondary_slide_out();
-                            }
-                        } else {
-                            let now = Instant::now();
-                            let expired = app
-                                .secondary
-                                .try_borrow()
-                                .ok()
-                                .and_then(|s| {
-                                    s.as_ref().and_then(|w| {
-                                        w.hide_deadline.try_borrow_mut().ok().map(|mut dl| {
-                                            match *dl {
-                                                Some(target) => now >= target,
-                                                None => {
-                                                    if matches!(
-                                                        cph,
-                                                        SlidePhase::IdleVisible
-                                                            | SlidePhase::SlidingIn
-                                                    ) {
-                                                        *dl = Some(
-                                                            now + std::time::Duration::from_secs(
-                                                                hide_delay_secs,
-                                                            ),
-                                                        );
-                                                    }
-                                                    false
-                                                }
-                                            }
-                                        })
-                                    })
-                                })
-                                .unwrap_or(false);
 
-                            if expired {
+                            let should_keep_open = near_edge || inside_sec;
+                            if should_keep_open {
+                                if let Ok(sec_opt) = app.secondary.try_borrow()
+                                    && let Some(ref sec_win) = *sec_opt
+                                    && let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut()
+                                {
+                                    *dl = None;
+                                }
+                                if matches!(cph, SlidePhase::IdleHidden | SlidePhase::SlidingOut) {
+                                    app.start_secondary_slide_in();
+                                }
+                            } else if hide_delay_secs == 0 {
                                 if let Ok(sec_opt) = app.secondary.try_borrow()
                                     && let Some(ref sec_win) = *sec_opt
                                     && let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut()
@@ -1126,6 +1264,51 @@ impl DockApp {
                                 }
                                 if matches!(cph, SlidePhase::IdleVisible | SlidePhase::SlidingIn) {
                                     app.start_secondary_slide_out();
+                                }
+                            } else {
+                                let now = Instant::now();
+                                let expired = app
+                                    .secondary
+                                    .try_borrow()
+                                    .ok()
+                                    .and_then(|s| {
+                                        s.as_ref().and_then(|w| {
+                                            w.hide_deadline.try_borrow_mut().ok().map(|mut dl| {
+                                                match *dl {
+                                                    Some(target) => now >= target,
+                                                    None => {
+                                                        if matches!(
+                                                            cph,
+                                                            SlidePhase::IdleVisible
+                                                                | SlidePhase::SlidingIn
+                                                        ) {
+                                                            *dl = Some(
+                                                                now + std::time::Duration::from_secs(
+                                                                    hide_delay_secs,
+                                                                ),
+                                                            );
+                                                        }
+                                                        false
+                                                    }
+                                                }
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+
+                                if expired {
+                                    if let Ok(sec_opt) = app.secondary.try_borrow()
+                                        && let Some(ref sec_win) = *sec_opt
+                                        && let Ok(mut dl) = sec_win.hide_deadline.try_borrow_mut()
+                                    {
+                                        *dl = None;
+                                    }
+                                    if matches!(
+                                        cph,
+                                        SlidePhase::IdleVisible | SlidePhase::SlidingIn
+                                    ) {
+                                        app.start_secondary_slide_out();
+                                    }
                                 }
                             }
                         }
@@ -1277,31 +1460,83 @@ impl DockApp {
             });
         }
 
-        let has_secondary = self
-            .config
-            .try_borrow()
-            .ok()
-            .and_then(|c| c.secondary_bar.as_ref().map(|_| ()))
-            .is_some();
+        let sec_info = self.config.try_borrow().ok().and_then(|c| {
+            c.secondary_bar.as_ref().map(|s| {
+                let next_pos = next_non_overlapping_position(&c.position, &s.position);
+                (s.hidden, next_pos)
+            })
+        });
 
-        let item_secondary = if has_secondary {
-            let m = gtk::MenuItem::with_label("Eliminar barra secundaria");
-            let app_weak = Rc::downgrade(self);
-            m.connect_activate(move |_| {
-                if let Some(app) = app_weak.upgrade() {
-                    app.delete_secondary_bar();
+        let item_secondary = match sec_info {
+            Some((is_hidden, next_pos_opt)) => {
+                let parent_item = gtk::MenuItem::with_label("Barra Secundaria");
+                let sub_menu = gtk::Menu::new();
+
+                let item_hide = gtk::MenuItem::with_label("Ocultar barra");
+                item_hide.set_sensitive(!is_hidden);
+                {
+                    let app_weak = Rc::downgrade(self);
+                    item_hide.connect_activate(move |_| {
+                        if let Some(app) = app_weak.upgrade() {
+                            app.set_secondary_hidden(true);
+                        }
+                    });
                 }
-            });
-            m
-        } else {
-            let m = gtk::MenuItem::with_label("Crear barra secundaria...");
-            let app_weak = Rc::downgrade(self);
-            m.connect_activate(move |_| {
-                if let Some(app) = app_weak.upgrade() {
-                    app.create_secondary_bar();
+
+                let item_show = gtk::MenuItem::with_label("Ver barra");
+                item_show.set_sensitive(is_hidden);
+                {
+                    let app_weak = Rc::downgrade(self);
+                    item_show.connect_activate(move |_| {
+                        if let Some(app) = app_weak.upgrade() {
+                            app.set_secondary_hidden(false);
+                        }
+                    });
                 }
-            });
-            m
+
+                let toggle_label = match next_pos_opt.as_deref() {
+                    Some(pos_name) => format!("Alternar posición ({pos_name})"),
+                    None => "Alternar posición (bloqueado)".to_string(),
+                };
+                let item_toggle_pos = gtk::MenuItem::with_label(&toggle_label);
+                item_toggle_pos.set_sensitive(next_pos_opt.is_some());
+                {
+                    let app_weak = Rc::downgrade(self);
+                    item_toggle_pos.connect_activate(move |_| {
+                        if let Some(app) = app_weak.upgrade() {
+                            app.toggle_secondary_position();
+                        }
+                    });
+                }
+
+                let item_delete = gtk::MenuItem::with_label("Borrar barra");
+                {
+                    let app_weak = Rc::downgrade(self);
+                    item_delete.connect_activate(move |_| {
+                        if let Some(app) = app_weak.upgrade() {
+                            app.delete_secondary_bar();
+                        }
+                    });
+                }
+
+                sub_menu.append(&item_hide);
+                sub_menu.append(&item_show);
+                sub_menu.append(&item_toggle_pos);
+                sub_menu.append(&gtk::SeparatorMenuItem::new());
+                sub_menu.append(&item_delete);
+                parent_item.set_submenu(Some(&sub_menu));
+                parent_item
+            }
+            None => {
+                let m = gtk::MenuItem::with_label("Crear barra secundaria...");
+                let app_weak = Rc::downgrade(self);
+                m.connect_activate(move |_| {
+                    if let Some(app) = app_weak.upgrade() {
+                        app.create_secondary_bar();
+                    }
+                });
+                m
+            }
         };
 
         let item_settings = gtk::MenuItem::with_label("Ajustes del Dock");
@@ -1320,12 +1555,26 @@ impl DockApp {
                     if ok {
                         let auto_hide_now = draft_cfg.auto_hide;
                         if let Ok(mut cfg) = app.config.try_borrow_mut() {
+                            let prev_hidden = cfg
+                                .secondary_bar
+                                .as_ref()
+                                .map(|s| s.hidden)
+                                .unwrap_or(false);
                             *cfg = draft_cfg;
+                            cfg.edge_margin = cfg.edge_margin.clamp(0, 100);
                             let ah = cfg.auto_hide;
                             let hd = cfg.hide_delay_secs;
+                            let primary_pos = cfg.position.clone();
                             if let Some(ref mut sec) = cfg.secondary_bar {
                                 sec.auto_hide = ah;
                                 sec.hide_delay_secs = hd;
+                                sec.hidden = prev_hidden;
+                                if sec.position == primary_pos
+                                    && let Some(safe_pos) =
+                                        next_non_overlapping_position(&primary_pos, &sec.position)
+                                {
+                                    sec.position = safe_pos;
+                                }
                             }
                             save_config(&cfg);
                         }
@@ -1409,7 +1658,37 @@ impl DockApp {
             });
         }
 
-        let item_del_bar = gtk::MenuItem::with_label("Eliminar esta barra");
+        let next_pos_opt = self.config.try_borrow().ok().and_then(|c| {
+            c.secondary_bar
+                .as_ref()
+                .and_then(|s| next_non_overlapping_position(&c.position, &s.position))
+        });
+        let toggle_label = match next_pos_opt.as_deref() {
+            Some(pos_name) => format!("Alternar posición ({pos_name})"),
+            None => "Alternar posición (bloqueado)".to_string(),
+        };
+        let item_toggle_pos = gtk::MenuItem::with_label(&toggle_label);
+        item_toggle_pos.set_sensitive(next_pos_opt.is_some());
+        {
+            let app_weak = Rc::downgrade(self);
+            item_toggle_pos.connect_activate(move |_| {
+                if let Some(app) = app_weak.upgrade() {
+                    app.toggle_secondary_position();
+                }
+            });
+        }
+
+        let item_hide_bar = gtk::MenuItem::with_label("Ocultar esta barra");
+        {
+            let app_weak = Rc::downgrade(self);
+            item_hide_bar.connect_activate(move |_| {
+                if let Some(app) = app_weak.upgrade() {
+                    app.set_secondary_hidden(true);
+                }
+            });
+        }
+
+        let item_del_bar = gtk::MenuItem::with_label("Borrar esta barra");
         {
             let app_weak = Rc::downgrade(self);
             item_del_bar.connect_activate(move |_| {
@@ -1421,6 +1700,9 @@ impl DockApp {
 
         menu.append(&item_add_folder);
         menu.append(&item_add_app);
+        menu.append(&gtk::SeparatorMenuItem::new());
+        menu.append(&item_toggle_pos);
+        menu.append(&item_hide_bar);
         menu.append(&gtk::SeparatorMenuItem::new());
         menu.append(&item_del_bar);
         menu.show_all();
@@ -1482,8 +1764,7 @@ impl DockApp {
 
             if let Some(stem) = Path::new(&item.icon).file_stem().and_then(|s| s.to_str())
                 && stem != item.icon
-                && let Ok(Some(pb)) =
-                    theme.load_icon(stem, size, gtk::IconLookupFlags::FORCE_SIZE)
+                && let Ok(Some(pb)) = theme.load_icon(stem, size, gtk::IconLookupFlags::FORCE_SIZE)
             {
                 return Some(pb);
             }
@@ -1622,11 +1903,20 @@ impl DockApp {
                 cfg.auto_hide,
                 cfg.hover_zoom,
                 1.0 + (cfg.hover_zoom_pct.clamp(1.0, 50.0) / 100.0),
+                sec.hidden,
             )
         };
 
-        let (apps, icon_sz, is_vertical, show_add_btn, auto_hide, hover_zoom, zoom_factor) =
-            sec_data;
+        let (
+            apps,
+            icon_sz,
+            is_vertical,
+            show_add_btn,
+            auto_hide,
+            hover_zoom,
+            zoom_factor,
+            is_hidden,
+        ) = sec_data;
 
         if let Ok(sec_opt) = self.secondary.try_borrow()
             && let Some(ref sec_win) = *sec_opt
@@ -1707,6 +1997,15 @@ impl DockApp {
         }
 
         self.update_secondary_layout();
+
+        if is_hidden {
+            if let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec_win) = *sec_opt
+            {
+                sec_win.window.hide();
+            }
+            return;
+        }
 
         let phase = self
             .secondary
@@ -2052,7 +2351,9 @@ impl DockApp {
                     && let Ok(mut cfg) = app.config.try_borrow_mut()
                 {
                     let target_opt = if is_secondary {
-                        cfg.secondary_bar.as_mut().and_then(|s| s.apps.get_mut(index))
+                        cfg.secondary_bar
+                            .as_mut()
+                            .and_then(|s| s.apps.get_mut(index))
                     } else {
                         cfg.apps.get_mut(index)
                     };
@@ -2096,7 +2397,9 @@ impl DockApp {
                             && let Ok(mut cfg) = app.config.try_borrow_mut()
                         {
                             let target_opt = if is_secondary {
-                                cfg.secondary_bar.as_mut().and_then(|s| s.apps.get_mut(index))
+                                cfg.secondary_bar
+                                    .as_mut()
+                                    .and_then(|s| s.apps.get_mut(index))
                             } else {
                                 cfg.apps.get_mut(index)
                             };
@@ -2262,6 +2565,15 @@ impl DockApp {
     }
 
     pub fn update_secondary_layout(&self) {
+        if self.is_secondary_hidden() {
+            if let Ok(sec_opt) = self.secondary.try_borrow()
+                && let Some(ref sec_win) = *sec_opt
+            {
+                sec_win.window.hide();
+            }
+            return;
+        }
+
         let (pos, thickness, icon_sz, keep_above, apps_len, show_add_btn) = {
             let Ok(cfg) = self.config.try_borrow() else {
                 return;

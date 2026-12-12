@@ -336,7 +336,10 @@ fn collect_windows_shortcuts(dir: &Path, out: &mut Vec<DockItem>) {
         let p = entry.path();
         if p.is_dir() {
             collect_windows_shortcuts(&p, out);
-        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase())
+        } else if let Some(ext) = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
             && matches!(ext.as_str(), "lnk" | "exe")
         {
             let name = p

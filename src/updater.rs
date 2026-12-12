@@ -438,7 +438,10 @@ fn download_and_apply_zip(version: &str, asset_name: &str, url: &str) -> UpdateP
 
     let mut resp = match agent
         .get(url)
-        .header("User-Agent", &format!("RustDock/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            &format!("RustDock/{}", env!("CARGO_PKG_VERSION")),
+        )
         .call()
     {
         Ok(r) => r,

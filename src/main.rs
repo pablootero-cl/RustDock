@@ -1,5 +1,5 @@
 use crate::config::{
-    create_folder_item, detect_folder_icon, load_config, save_config, DockConfig, DockItem,
+    DockConfig, DockItem, create_folder_item, detect_folder_icon, load_config, save_config,
 };
 use crate::desktop_integration::register_in_start_menu;
 use crate::launcher::{launch_item, open_path_with_default, parse_desktop_file};

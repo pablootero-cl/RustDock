@@ -7,6 +7,29 @@ use std::process::Command;
 // `true`  = activado (casilla marcada)
 // `false` = desactivado (casilla sin marcar)
 
+pub const ALL_DOCK_POSITIONS: &[&str] = &["left", "right", "top", "bottom"];
+
+pub fn available_secondary_positions(primary_pos: &str) -> Vec<&'static str> {
+    ALL_DOCK_POSITIONS
+        .iter()
+        .copied()
+        .filter(|&pos| pos != primary_pos)
+        .collect()
+}
+
+pub fn next_non_overlapping_position(primary_pos: &str, current_sec_pos: &str) -> Option<String> {
+    let candidates = available_secondary_positions(primary_pos);
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(idx) = candidates.iter().position(|&p| p == current_sec_pos) {
+        let next_idx = (idx + 1) % candidates.len();
+        Some(candidates[next_idx].to_string())
+    } else {
+        Some(candidates[0].to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockItem {
@@ -43,9 +66,10 @@ impl Default for DockItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecondaryBarConfig {
-    pub position: String, // "left" | "right" | "top" | "bottom"
-    pub auto_hide: bool,  // true = activado, false = desactivado
+    pub position: String,     // "left" | "right" | "top" | "bottom"
+    pub auto_hide: bool,      // true = activado, false = desactivado
     pub hide_delay_secs: i32, // 0 = inmediato, 1..=3 segundos
+    pub hidden: bool,         // true = oculta manualmente sin borrar, false = visible
     pub apps: Vec<DockItem>,
 }
 
@@ -55,6 +79,7 @@ impl Default for SecondaryBarConfig {
             position: "right".to_string(),
             auto_hide: false, // false = desactivado
             hide_delay_secs: 1,
+            hidden: false, // false = visible
             apps: Vec::new(),
         }
     }
@@ -67,12 +92,13 @@ pub struct DockConfig {
     pub icon_size: i32,
     pub bar_thickness: i32,
     pub opacity: i32,
-    pub keep_above: bool,     // true = activado, false = desactivado
+    pub keep_above: bool,      // true = activado, false = desactivado
     pub show_add_button: bool, // true = activado, false = desactivado
-    pub auto_hide: bool,      // true = activado, false = desactivado
-    pub hide_delay_secs: i32, // 0 = inmediato, 1..=3 segundos
-    pub hover_zoom: bool,     // true = activado, false = desactivado
-    pub hover_zoom_pct: f64,  // porcentaje de aumento al pasar el ratón (ej. 25.0 = +25%)
+    pub auto_hide: bool,       // true = activado, false = desactivado
+    pub hide_delay_secs: i32,  // 0 = inmediato, 1..=3 segundos
+    pub edge_margin: i32,      // margen de activación en píxeles (ej. 1..=40)
+    pub hover_zoom: bool,      // true = activado, false = desactivado
+    pub hover_zoom_pct: f64,   // porcentaje de aumento al pasar el ratón (ej. 25.0 = +25%)
     pub apps: Vec<DockItem>,
     pub secondary_bar: Option<SecondaryBarConfig>,
 }
@@ -88,6 +114,7 @@ impl Default for DockConfig {
             show_add_button: true, // true = activado
             auto_hide: false,      // false = desactivado
             hide_delay_secs: 1,
+            edge_margin: 6,
             hover_zoom: true, // true = activado
             hover_zoom_pct: 25.0,
             apps: vec![default_calculator_item()],
@@ -95,6 +122,7 @@ impl Default for DockConfig {
                 position: "right".to_string(),
                 auto_hide: false, // false = desactivado
                 hide_delay_secs: 1,
+                hidden: false, // false = visible
                 apps: Vec::new(),
             }),
         }
@@ -152,9 +180,15 @@ pub fn load_config() -> DockConfig {
         && let Ok(mut cfg) = serde_json::from_str::<DockConfig>(&content)
     {
         cfg.hide_delay_secs = cfg.hide_delay_secs.clamp(0, 3);
+        cfg.edge_margin = cfg.edge_margin.clamp(1, 40);
         cfg.hover_zoom_pct = cfg.hover_zoom_pct.clamp(1.0, 50.0);
         if let Some(ref mut sec) = cfg.secondary_bar {
             sec.hide_delay_secs = sec.hide_delay_secs.clamp(0, 3);
+            if sec.position == cfg.position
+                && let Some(safe_pos) = next_non_overlapping_position(&cfg.position, &sec.position)
+            {
+                sec.position = safe_pos;
+            }
         }
         return cfg;
     }
