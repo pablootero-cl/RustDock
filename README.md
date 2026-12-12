@@ -33,6 +33,9 @@
 
 * **Gestión ágil de elementos:** permite agregar aplicaciones o carpetas (desde diálogo o arrastrando y soltando), reordenar íconos mediante *drag and drop*, renombrar, personalizar carpetas, ver contenido rápido y quitar elementos desde el menú contextual.
 
+### Descarga, compilación y uso
+- **Descarga (Releases):** [Descargar v0.2.1 desde GitHub Releases](https://github.com/pablootero-cl/RostDock/releases)
+
 ### Requisitos y compilación en Linux
 
 * **Sistema operativo:** Linux (probado en **Linux Mint Cinnamon**; en progreso en **KDE Plasma**).
@@ -77,6 +80,9 @@ cargo build --release
 * **Animations & Customization:** includes animated auto-hide, icon hover zoom, configurable opacity, icon sizing, optional item labels, color badges, and folder entry counts.
 
 * **Item Management:** add applications or folders (via picker or drag-and-drop), reorder items via drag-and-drop, rename items, customize folders, browse quick folder contents, and remove entries from the context menu.
+
+### Descarga, compilación y uso
+- **Descarga (Releases):** [Descargar v0.2.1 desde GitHub Releases](https://github.com/pablootero-cl/RostDock/releases)
 
 ### Requirements & Building on Linux
 
