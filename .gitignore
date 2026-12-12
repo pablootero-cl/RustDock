@@ -1,0 +1,30 @@
+# Directorio de compilación de Cargo
+/target/
+target/
+
+# Carpetas de release o paquetes manuales
+release/
+releases/
+
+# Configuración local de ejecución
+config.json
+
+# Editores e IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Archivos del sistema
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Ejecutables o paquetes sueltos en la raíz
+*.exe
+*.dll
+*.so
+*.dylib
+*.appimage
+*.flatpak
